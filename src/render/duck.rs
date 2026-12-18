@@ -45,7 +45,7 @@ impl DuckShape {
         let growth = calculate_growth_fraction(development.total_contributions);
         let adult = calculate_growth_fraction(YOUNG_SHAPE_CONTRIBUTIONS);
         Self {
-            radius: 16.0 + 41.0 * growth,
+            radius: 31.0 + 33.0 * growth,
             young: 1.0 - (growth / adult).min(1.0),
         }
     }
@@ -85,13 +85,13 @@ impl DuckSwimLoop {
         }
     }
 
-    /// The loop lasts 12–18 seconds, according to recent contribution activity.
+    /// The loop lasts 10–14 seconds, according to recent contribution activity.
     pub fn frame_count(&self) -> u32 {
         match self.behavior {
-            Behavior::DeepRest => 270,
-            Behavior::Rest | Behavior::SurfaceFeeding => 240,
-            Behavior::Cruise => 210,
-            Behavior::Dart => 180,
+            Behavior::DeepRest => 210,
+            Behavior::Rest | Behavior::SurfaceFeeding => 180,
+            Behavior::Cruise => 165,
+            Behavior::Dart => 150,
         }
     }
 
@@ -530,9 +530,118 @@ fn render_duck(
         paint_peas_and_ripples(pond, &mut pixels, mouth, feeding_heading, phase, shape.radius);
     }
 
+    // Composite the pond underneath the duck, its outline, ripples and peas.
+    paint_pond(pond, &mut pixels);
+
     KoiFrame {
         pond_size: pond,
         rgba_pixels: pixels,
+    }
+}
+
+// A few floating washes of water, not a closed pond outline. All outer pixels
+// are fully transparent, so the picture blends into a GitHub README.
+const POND_DEEP: [u8; 4] = [38, 88, 108, 255];
+const POND_MID: [u8; 4] = [45, 105, 124, 255];
+const POND_LIGHT: [u8; 4] = [58, 125, 141, 255];
+const POND_GLINT: [u8; 4] = [91, 155, 169, 255];
+const LEAF_DARK: [u8; 4] = [37, 81, 63, 255];
+const LEAF_LIGHT: [u8; 4] = [82, 137, 76, 255];
+const LEAF_VEIN: [u8; 4] = [108, 160, 91, 255];
+const FLOWER: [u8; 4] = [240, 173, 189, 255];
+const FLOWER_LIGHT: [u8; 4] = [255, 223, 208, 255];
+
+// Each brush stroke is a tapered horizontal ribbon with a bowed centerline.
+// Its coordinates are normalized so the composition adapts to the canvas.
+const WATER_STROKES: [(f64, f64, f64, f64, f64, f64, [u8; 4]); 13] = [
+    (0.42, 0.43, 0.37, 0.084, 0.035, 0.024, POND_DEEP),
+    (0.61, 0.54, 0.33, 0.100, -0.045, -0.018, POND_DEEP),
+    (0.27, 0.52, 0.20, 0.072, 0.030, -0.020, POND_MID),
+    (0.62, 0.36, 0.24, 0.062, 0.023, 0.018, POND_MID),
+    (0.52, 0.65, 0.31, 0.063, -0.022, 0.020, POND_MID),
+    (0.80, 0.60, 0.15, 0.047, -0.020, 0.016, POND_LIGHT),
+    (0.23, 0.32, 0.13, 0.044, 0.013, -0.013, POND_LIGHT),
+    (0.36, 0.26, 0.15, 0.010, 0.013, 0.009, POND_LIGHT),
+    (0.73, 0.27, 0.12, 0.011, -0.010, 0.008, POND_LIGHT),
+    (0.12, 0.61, 0.065, 0.012, -0.012, -0.008, POND_LIGHT),
+    (0.27, 0.73, 0.12, 0.013, 0.013, -0.005, POND_LIGHT),
+    (0.65, 0.76, 0.16, 0.013, -0.012, 0.008, POND_LIGHT),
+    (0.89, 0.48, 0.065, 0.012, 0.016, -0.008, POND_LIGHT),
+];
+
+fn pond_scene_color(pond: PondSize, x: u32, y: u32) -> Option<[u8; 4]> {
+    let w = f64::from(pond.width_pixels());
+    let h = f64::from(pond.height_pixels());
+    if x < 2 || y < 2 || x + 2 >= pond.width_pixels() || y + 2 >= pond.height_pixels() {
+        return None;
+    }
+    let px = f64::from(x) + 0.5;
+    let py = f64::from(y) + 0.5;
+    let nx = px / w;
+    let ny = py / h;
+
+    // Floating lily pads are small accents, not part of an enclosing bank.
+    for (cx, cy, r, blossom) in [
+        (0.16, 0.34, 14.0, true),
+        (0.19, 0.29, 9.0, false),
+        (0.21, 0.36, 11.0, false),
+        (0.83, 0.64, 14.0, true),
+        (0.80, 0.69, 10.0, false),
+        (0.86, 0.59, 8.0, false),
+    ] {
+        let dx = (px - w * cx) / r;
+        let dy = (py - h * cy) / (r * 0.53);
+        let d = dx * dx + dy * dy;
+        let notch = dx > 0.0 && dy.abs() < dx * 0.28;
+        if d <= 1.0 && !notch {
+            if blossom && dx.abs() < 0.23 && (dy + 0.20).abs() < 0.45 {
+                return Some(if dy < -0.20 { FLOWER_LIGHT } else { FLOWER });
+            }
+            return Some(if d > 0.77 {
+                LEAF_DARK
+            } else if dy.abs() < 0.10 && dx < 0.0 {
+                LEAF_VEIN
+            } else {
+                LEAF_LIGHT
+            });
+        }
+    }
+
+    // Overlapping paint-like water bands and detached strokes. Transparent gaps
+    // remain even within the scene instead of one solid enclosing silhouette.
+    let mut background = None;
+    for (cx, cy, rx, ry, bow, slant, color) in WATER_STROKES {
+        let u = (nx - cx) / rx;
+        if u.abs() >= 1.0 {
+            continue;
+        }
+        let curve = bow * (u * u - 0.3) + slant * u;
+        let v = (ny - cy - curve) / ry;
+        if v * v + u.powi(6) <= 1.0 {
+            background = Some(color);
+        }
+    }
+    let color = background?;
+    // Only a handful of glints: enough to suggest water without a noisy grid.
+    let row = y / 17;
+    let streak = (x + row * 23 + (row * row * 7) % 43) % 89;
+    if y % 17 == 0 && streak < 7 + (row * 5) % 12 {
+        Some(POND_GLINT)
+    } else {
+        Some(color)
+    }
+}
+
+fn paint_pond(pond: PondSize, pixels: &mut [[u8; 4]]) {
+    let width = pond.width_pixels();
+    for (index, pixel) in pixels.iter_mut().enumerate() {
+        if pixel[3] == 0 {
+            let x = index as u32 % width;
+            let y = index as u32 / width;
+            if let Some(background) = pond_scene_color(pond, x, y) {
+                *pixel = background;
+            }
+        }
     }
 }
 
@@ -728,8 +837,12 @@ mod tests {
     fn duck_plumage_does_not_use_language_pigments() {
         let development = fixture();
         let frame = render_duck_in(&development, KoiBody::Gold, PondSize::default());
-        for color in frame.rgba_pixels {
-            assert!(color[3] == 0 || PLUMAGE.contains(&color) || BILL.contains(&color)
+        assert!(frame.rgba_pixels.iter().any(|color| PLUMAGE.contains(color)));
+        let width = frame.pond_size.width_pixels();
+        for (i, color) in frame.rgba_pixels.into_iter().enumerate() {
+            let background = pond_scene_color(frame.pond_size, i as u32 % width, i as u32 / width);
+            assert!(color[3] == 0 || background == Some(color) || PLUMAGE.contains(&color)
+                || BILL.contains(&color)
                 || [OUTLINE, EYE, EYE_LIGHT, WATER, WATER_LIGHT].contains(&color));
         }
     }
@@ -741,7 +854,7 @@ mod tests {
         let young = render_duck_in(&development, KoiBody::White, PondSize::default());
         development.total_contributions = MAX_GROWTH_CONTRIBUTIONS;
         let adult = render_duck_in(&development, KoiBody::White, PondSize::default());
-        let area = |frame: &KoiFrame| frame.rgba_pixels.iter().filter(|p| p[3] > 0).count();
+        let area = |frame: &KoiFrame| frame.rgba_pixels.iter().filter(|p| PLUMAGE.contains(p)).count();
         assert!(area(&adult) > area(&young));
         assert_eq!(adult, render_duck_in(&development, KoiBody::White, PondSize::default()));
     }
@@ -769,6 +882,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn abstract_pond_has_visible_water_and_transparent_corners() {
+        let pond: PondSize = "640x256".parse().unwrap();
+        let frame = render_duck_in(&fixture(), KoiBody::White, pond);
+        assert!(frame.rgba_pixels.iter().any(|p| *p == POND_DEEP));
+        assert!(frame.rgba_pixels.iter().any(|p| *p == POND_LIGHT));
+        assert!(frame.rgba_pixels.iter().any(|p| *p == LEAF_LIGHT));
+        assert_eq!(frame.rgba_pixels[0][3], 0);
     }
 
     #[test]
