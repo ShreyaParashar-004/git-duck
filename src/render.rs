@@ -22,6 +22,7 @@
 mod anatomy;
 mod body;
 mod curve;
+mod duck;
 mod eyes;
 mod fins;
 mod frame;
@@ -41,6 +42,8 @@ use crate::motion::{
     stretched_frame_count,
 };
 use crate::pond::{Lap, PondSize};
+
+pub use duck::{DuckSwimLoop, render_duck_in};
 
 use anatomy::{KoiAnatomy, calculate_anatomy};
 use body::{build_spine, calculate_body_half_width};

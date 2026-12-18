@@ -15,7 +15,7 @@ use git_koi::output::{
     ExportScale, encode_gif_scaled, encode_png_scaled, encode_preview_html_scaled,
 };
 use git_koi::pond::PondSize;
-use git_koi::render::{SwimLoop, render_koi_in};
+use git_koi::render::{DuckSwimLoop, render_duck_in};
 
 /// The command's usage, listing the bodies from [`KoiBody::ALL`] so the help names every
 /// body the parser accepts, and the pond and scale limits from their definitions.
@@ -204,13 +204,13 @@ fn render_day(
     let koi_development = derive_koi_development(&account_snapshot)
         .map_err(|development_error| development_error.to_string())?;
     let behavior = select_behavior(&koi_development);
-    let swim_loop = SwimLoop::new(&koi_development, koi_body, behavior, pond_size);
+    let swim_loop = DuckSwimLoop::new(&koi_development, koi_body, behavior, pond_size);
     let swim_frames =
         (0..swim_loop.frame_count()).map(|frame_index| swim_loop.render_frame(frame_index));
     let gif_bytes = encode_gif_scaled(swim_frames, export_scale)
         .map_err(|encoding_error| encoding_error.to_string())?;
     let png_bytes = encode_png_scaled(
-        &render_koi_in(&koi_development, koi_body, pond_size),
+        &render_duck_in(&koi_development, koi_body, pond_size),
         export_scale,
     )
     .map_err(|encoding_error| encoding_error.to_string())?;
@@ -221,7 +221,10 @@ fn render_day(
     if pond_size != PondSize::default() {
         caption.push_str(&format!(", {pond_size} pond"));
     }
-    let preview_html = encode_preview_html_scaled(&caption, pond_size, export_scale);
+    let preview_html = encode_preview_html_scaled(&caption, pond_size, export_scale)
+        .replace("git-koi preview", "git-duck preview")
+        .replace("The koi swimming", "The duck swimming")
+        .replace("The koi, still", "The duck, still");
     let koi_line = compose_koi_line(behavior, &koi_development);
     Ok([
         ("koi.gif", gif_bytes),
