@@ -54,9 +54,9 @@ impl DuckShape {
         let ellipse_width = |cx: f64, rx: f64, ry: f64| {
             ry * (1.0 - ((x - cx) / rx).powi(2)).max(0.0).sqrt()
         };
-        ellipse_width(-0.21, 0.64, 0.54)
-            .max(ellipse_width(0.32, 0.31, 0.24))
-            .max(ellipse_width(0.57, 0.34 + 0.05 * self.young, 0.33 + 0.04 * self.young))
+        ellipse_width(-0.18, 0.70, 0.40)
+            .max(ellipse_width(0.21, 0.27, 0.225))
+            .max(ellipse_width(0.40, 0.32 + 0.035 * self.young, 0.29 + 0.035 * self.young))
             .max(ellipse_width(-0.78, 0.27, 0.24))
             .max(0.035)
     }
@@ -157,8 +157,119 @@ fn position_and_heading(pose: &SwimPose, lap: Option<&Lap>) -> ([f64; 2], [f64; 
     }
 }
 
-fn ellipse(x: f64, y: f64, cx: f64, cy: f64, rx: f64, ry: f64) -> f64 {
-    ((x - cx) / rx).powi(2) + ((y - cy) / ry).powi(2)
+// An orthographic camera looking slightly down at the water. All yaw angles
+// are rendered from the same three-dimensional shape, not from flipped sprites.
+const ELEVATION_SIN: f64 = 0.34;
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[derive(Clone, Copy)]
+struct Camera {
+    right: [f64; 3],
+    down: [f64; 3],
+    near: [f64; 3],
+}
+
+impl Camera {
+    fn new(heading: [f64; 2]) -> Self {
+        let [x, y] = heading;
+        let up = ELEVATION_SIN;
+        let forward = (1.0 - up * up).sqrt();
+        Self {
+            right: [x, -y, 0.0],
+            down: [y * up, x * up, -forward],
+            near: [y * forward, x * forward, up],
+        }
+    }
+
+    fn project(self, point: [f64; 3]) -> [f64; 2] {
+        [dot(self.right, point), dot(self.down, point)]
+    }
+
+    fn ray_origin(self, x: f64, y: f64) -> [f64; 3] {
+        [0, 1, 2].map(|i| self.right[i] * x + self.down[i] * y)
+    }
+
+    fn lighting(self, normal: [f64; 3]) -> f64 {
+        (-0.28 * dot(normal, self.right) - 0.53 * dot(normal, self.down)
+            + 0.79 * dot(normal, self.near))
+        .max(0.0)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PartKind {
+    Plumage,
+    Wing,
+    UpperBill,
+    LowerBill,
+    Eye,
+    Nostril,
+}
+
+// The original pixel art is produced by intersecting each pixel's viewing ray
+// with ellipsoids. Picking the closest surface gives true, continuous turns.
+struct Part {
+    kind: PartKind,
+    center: [f64; 3],
+    radii: [f64; 3],
+    screen_center: [f64; 2],
+    screen_radius: [f64; 2],
+    direction_scaled: [f64; 3],
+    a: f64,
+}
+
+struct Hit {
+    depth: f64,
+    point: [f64; 3],
+    normal: [f64; 3],
+}
+
+impl Part {
+    fn new(camera: Camera, kind: PartKind, center: [f64; 3], radii: [f64; 3]) -> Self {
+        let direction_scaled = [0, 1, 2].map(|i| camera.near[i] / radii[i]);
+        let screen_radius = [camera.right, camera.down].map(|axis| {
+            [0, 1, 2]
+                .map(|i| (axis[i] * radii[i]).powi(2))
+                .iter()
+                .sum::<f64>()
+                .sqrt()
+        });
+        Self {
+            kind,
+            center,
+            radii,
+            screen_center: camera.project(center),
+            screen_radius,
+            direction_scaled,
+            a: dot(direction_scaled, direction_scaled),
+        }
+    }
+
+    fn hit(&self, camera: Camera, screen: [f64; 2], origin: [f64; 3]) -> Option<Hit> {
+        if (0..2).any(|i| (screen[i] - self.screen_center[i]).abs() > self.screen_radius[i]) {
+            return None;
+        }
+        let offset = [0, 1, 2].map(|i| (origin[i] - self.center[i]) / self.radii[i]);
+        let b = dot(offset, self.direction_scaled);
+        let discriminant = b * b - self.a * (dot(offset, offset) - 1.0);
+        if discriminant < 0.0 {
+            return None;
+        }
+        let depth = (-b + discriminant.sqrt()) / self.a;
+        let point = [0, 1, 2].map(|i| origin[i] + camera.near[i] * depth);
+        let raw_normal =
+            [0, 1, 2].map(|i| (point[i] - self.center[i]) / self.radii[i].powi(2));
+        let length = dot(raw_normal, raw_normal).sqrt();
+        let normal = raw_normal.map(|component| component / length);
+        Some(Hit {
+            depth,
+            point,
+            normal,
+        })
+    }
 }
 
 struct DuckPose<'a> {
@@ -169,19 +280,94 @@ struct DuckPose<'a> {
 
 impl DuckPose<'_> {
     fn head_x(&self) -> f64 {
-        // Draw the head tucked closer to its body when resting.
-        0.57 - 0.23 * self.pose.depth
+        0.40 - 0.20 * self.pose.depth + 0.12 * self.dip()
     }
 
-    fn bill_x(&self) -> f64 {
-        self.head_x() + 0.35 + 0.035 * self.pose.mouth_opening
+    fn head_z(&self) -> f64 {
+        0.52 - 0.26 * self.pose.depth - 0.32 * self.dip()
     }
 
-    fn surface(&self, x: f64, y: f64, pixel: [u32; 2]) -> SurfacePoint {
+    fn dip(&self) -> f64 {
+        if self.pose.feeding_phase.is_some() {
+            self.pose.mouth_opening
+        } else {
+            0.0
+        }
+    }
+
+    fn bill_tip(&self) -> [f64; 3] {
+        [self.head_x() + 0.62, 0.0, self.head_z() - 0.065]
+    }
+
+    fn parts(&self, camera: Camera) -> Vec<Part> {
+        let mut parts = Vec::with_capacity(13);
+        let mut add = |kind, center, radii| {
+            parts.push(Part::new(camera, kind, center, radii));
+        };
+        let hx = self.head_x();
+        let hz = self.head_z();
+        let young = self.shape.young;
+        let wave = self.pose.wave_phase_radians.sin() * self.pose.wave_strength.min(1.0);
+
+        // Layered tail feathers, rounded floating body, and a short upright neck.
+        add(PartKind::Plumage, [-0.80, 0.0, 0.09], [0.26, 0.25, 0.135]);
+        add(PartKind::Plumage, [-0.91, 0.0, 0.17], [0.15, 0.185, 0.09]);
+        add(PartKind::Plumage, [-0.18, 0.0, -0.045], [0.70, 0.40, 0.34]);
+        add(PartKind::Plumage, [hx - 0.19, 0.0, hz - 0.26], [0.27, 0.225, 0.31]);
+        for side in [-1.0, 1.0] {
+            // Folded wings flex slightly with the original stroke phase.
+            add(
+                PartKind::Wing,
+                [-0.18 + 0.018 * wave * side, side * 0.34, 0.045],
+                [0.47, 0.13, 0.21],
+            );
+        }
+        add(
+            PartKind::Plumage,
+            [hx, 0.0, hz],
+            [0.32 + 0.035 * young, 0.29 + 0.035 * young, 0.32 + 0.04 * young],
+        );
+
+        // The two bill halves part during feeding. The neck lowers toward peas.
+        let bx = hx + 0.36;
+        let bz = hz - 0.065;
+        add(
+            PartKind::LowerBill,
+            [bx - 0.015, 0.0, bz - 0.055 - self.dip() * 0.075],
+            [0.245, 0.158, 0.065],
+        );
+        add(PartKind::UpperBill, [bx, 0.0, bz + 0.025], [0.26, 0.19, 0.076]);
+
+        let eye_radius = (0.061 + 0.015 * young).max(1.15 / self.shape.radius);
+        let eye_height = if self.pose.depth > 0.3 {
+            (eye_radius * 0.27).max(0.5 / self.shape.radius)
+        } else {
+            eye_radius
+        };
+        for side in [-1.0, 1.0] {
+            add(
+                PartKind::Eye,
+                [hx + 0.11, side * (0.27 + 0.025 * young), hz + 0.08],
+                [eye_radius, 0.034, eye_height],
+            );
+            add(
+                PartKind::Nostril,
+                [bx + 0.065, side * 0.105, bz + 0.082],
+                [0.022, 0.014, 0.013],
+            );
+        }
+
+        parts
+    }
+
+    fn surface(&self, point: [f64; 3], pixel: [u32; 2]) -> SurfacePoint {
+        let [x, y, z] = point;
         let width = self.shape.half_width(x);
+        // Wrap language markings around the upright body so they turn with it.
+        let lateral = y.atan2(z + 0.08) / std::f64::consts::PI;
         SurfacePoint {
             along_fraction: ((1.1 - x) / 2.16).clamp(0.0, 1.0),
-            lateral_fraction: (y / width).clamp(-1.0, 1.0),
+            lateral_fraction: lateral.clamp(-1.0, 1.0),
             length_pixels: 2.16 * self.shape.radius,
             half_width_pixels: (width * self.shape.radius).max(1.0),
             dither_threshold: calculate_dither_threshold(pixel),
@@ -196,7 +382,8 @@ impl DuckPose<'_> {
         wing: Option<f64>,
     ) -> [u8; 4] {
         let patch = self.coat.paint(Print::Patches, surface);
-        if patch.is_some() && wing.is_none()
+        if patch.is_some()
+            && wing.is_none()
             && let Some(glint) = self.coat.paint(Print::Glints, surface)
         {
             return glint.shade_ramp[0];
@@ -215,92 +402,47 @@ impl DuckPose<'_> {
         adjust_saturation(choose_shade(paint.shade_ramp, light, pixel), paint.saturation)
     }
 
-    // Coordinates are in duck radii, positive x points toward the bill.
-    fn shade(&self, x: f64, y: f64, pixel: [u32; 2]) -> Option<[u8; 4]> {
-        let surface = self.surface(x, y, pixel);
-        let head_x = self.head_x();
-        let young = self.shape.young;
-        let bill_x = self.bill_x();
-        let side = if y < 0.0 { -1.0 } else { 1.0 };
-        let abs_y = y.abs();
-        let wave = self.pose.wave_phase_radians.sin() * self.pose.wave_strength.min(1.0);
-
-        // Webbed feet are visible behind the wings, moving in counterphase.
-        let foot_x = -0.70 + wave * side * 0.07;
-        let foot_y = 0.39 + wave * side * 0.06;
-        let foot = ellipse(x, abs_y, foot_x, foot_y, 0.15, 0.09);
-        let toe = ellipse(x, abs_y, foot_x - 0.095, foot_y + 0.05, 0.095, 0.07);
-        let mut color = if foot <= 1.0 || toe <= 1.0 {
-            Some(choose_shade(&BILL, 0.45, pixel))
-        } else {
-            None
-        };
-
-        // Compact tail feathers, body and neck.
-        let tail = ellipse(x, y, -0.80 + 0.035 * wave, 0.0, 0.25, 0.23);
-        let body = ellipse(x, y, -0.21, 0.0, 0.64, 0.54);
-        let neck = ellipse(x, y, head_x - 0.22, 0.0, 0.31, 0.24);
-        let torso = tail.min(body).min(neck);
-        if torso <= 1.0 {
-            let brightness = 0.95 - 0.43 * torso.sqrt() - 0.08 * y;
-            color = Some(self.plumage(&surface, pixel, brightness, None));
-        }
-
-        // Folded feathered wings, slightly flexing as the duck paddles.
-        let wing_angle = side * (0.10 + 0.07 * wave);
-        let dx = x + 0.20;
-        let dy = y - side * 0.32;
-        let wing_x = dx * wing_angle.cos() + dy * wing_angle.sin();
-        let wing_y = -dx * wing_angle.sin() + dy * wing_angle.cos();
-        let wing = (wing_x / 0.47).powi(2) + (wing_y / 0.19).powi(2);
-        if wing <= 1.0 {
-            let feather_detail = ((0.47 - wing_x) / 0.94).clamp(0.0, 1.0);
-            let feather_seam = wing_x < 0.02
-                && ((wing_y + side * 0.08 * wing_x) * self.shape.radius * 0.37)
-                    .rem_euclid(1.0) < 0.16;
-            let brightness = if wing > 0.85 || feather_seam {
-                0.34
-            } else {
-                0.88 - 0.32 * wing.sqrt()
-            };
-            color = Some(self.plumage(&surface, pixel, brightness, Some(feather_detail.max(wing.sqrt() * 0.8))));
-        }
-
-        // Round head with larger eyes on ducklings.
-        let head = ellipse(x, y, head_x, 0.0, 0.34 + 0.05 * young, 0.33 + 0.04 * young);
-        if head <= 1.0 {
-            color = Some(self.plumage(&surface, pixel, 0.98 - 0.40 * head.sqrt() - 0.07 * y, None));
-        }
-
-        // Broad, orange bill, with a dark seam when opening to eat.
-        let bill = ellipse(x, y, bill_x, 0.0, 0.22, 0.195);
-        if bill <= 1.0 {
-            let mouth_opening = self.pose.mouth_opening;
-            let open = mouth_opening > 0.20
-                && x > bill_x + 0.055
-                && abs_y < 0.085 * mouth_opening;
-            let nostril = ellipse(x, abs_y, bill_x - 0.055, 0.07, 0.024, 0.022) < 1.0;
-            color = Some(if open || nostril {
-                BILL[0]
-            } else {
-                choose_shade(&BILL, 0.97 - 0.48 * bill.sqrt() - 0.18 * y, pixel)
-            });
-        }
-
-        // The eyes remain visibly above the water during both rest behaviors.
-        let eye_x = head_x + 0.095;
-        let eye_y = 0.235 + 0.025 * young;
-        let eye_radius = (0.052 + 0.022 * young).max(1.15 / self.shape.radius);
-        let eye_height = if self.pose.depth > 0.3 { eye_radius * 0.30 } else { eye_radius };
-        if ellipse(x, abs_y, eye_x, eye_y, eye_radius, eye_height.max(0.5 / self.shape.radius)) <= 1.0 {
-            color = Some(EYE);
-            if self.pose.depth <= 0.3
-                && ellipse(x, abs_y, eye_x + eye_radius * 0.24, eye_y - eye_radius * 0.24, eye_radius * 0.28, eye_radius * 0.28) <= 1.0
-            {
-                color = Some(EYE_LIGHT);
+    fn shade(
+        &self,
+        camera: Camera,
+        parts: &[Part],
+        screen: [f64; 2],
+        pixel: [u32; 2],
+    ) -> Option<[u8; 4]> {
+        let origin = camera.ray_origin(screen[0], screen[1]);
+        let (part, hit) = parts
+            .iter()
+            .filter_map(|part| part.hit(camera, screen, origin).map(|hit| (part, hit)))
+            .max_by(|a, b| a.1.depth.total_cmp(&b.1.depth))?;
+        let light = camera.lighting(hit.normal);
+        let brightness = 0.41 + 0.57 * light;
+        match part.kind {
+            PartKind::Eye => {
+                if self.pose.depth <= 0.3 && light > 0.91 {
+                    Some(EYE_LIGHT)
+                } else {
+                    Some(EYE)
+                }
+            }
+            PartKind::Nostril => Some(BILL[0]),
+            PartKind::UpperBill => Some(choose_shade(&BILL, brightness, pixel)),
+            PartKind::LowerBill => Some(choose_shade(&BILL, brightness - 0.20, pixel)),
+            PartKind::Plumage => {
+                let surface = self.surface(hit.point, pixel);
+                Some(self.plumage(&surface, pixel, brightness, None))
+            }
+            PartKind::Wing => {
+                let x = (hit.point[0] - part.center[0]) / part.radii[0];
+                let z = (hit.point[2] - part.center[2]) / part.radii[2];
+                let feather = (z + 0.3 * x).abs();
+                let seam = x < -0.06 && (feather - 0.44).abs() < 0.09;
+                let tip = ((1.0 - x) / 2.0).clamp(0.0, 1.0);
+                let rim = (x * x + z * z).sqrt() * 0.8;
+                let surface = self.surface(hit.point, pixel);
+                let shade = brightness - 0.12 - if seam { 0.15 } else { 0.0 };
+                Some(self.plumage(&surface, pixel, shade, Some(tip.max(rim))))
             }
         }
-        color
     }
 }
 
@@ -315,13 +457,16 @@ fn render_duck(
     let width = pond.width_pixels();
     let height = pond.height_pixels();
     let half = [f64::from(width) / 2.0, f64::from(height) / 2.0];
-    let side = [-heading[1], heading[0]];
-    // Keep the outline in the pond, including the bill and webbed toes.
+
+    // A little vertical bob; the camera keeps the duck upright while it yaws.
+    center[1] += shape.radius * 0.025 * pose.wave_phase_radians.sin();
     for axis in 0..2 {
         let limit = (half[axis] - shape.radius * CLEARANCE - 2.0).max(0.0);
         center[axis] = center[axis].clamp(-limit, limit) + half[axis];
     }
+    let camera = Camera::new(heading);
     let duck = DuckPose { shape, coat, pose };
+    let parts = duck.parts(camera);
     let mut pixels = vec![[0; 4]; pond.pixel_count()];
     let reach = shape.radius * CLEARANCE;
     let first_x = (center[0] - reach).floor().max(0.0) as u32;
@@ -330,11 +475,11 @@ fn render_duck(
     let last_y = (center[1] + reach).ceil().min(f64::from(height)) as u32;
     for py in first_y..last_y {
         for px in first_x..last_x {
-            let dx = (f64::from(px) + 0.5 - center[0]) / shape.radius;
-            let dy = (f64::from(py) + 0.5 - center[1]) / shape.radius;
-            let x = dx * heading[0] + dy * heading[1];
-            let y = dx * side[0] + dy * side[1];
-            if let Some(color) = duck.shade(x, y, [px, py]) {
+            let screen = [
+                (f64::from(px) + 0.5 - center[0]) / shape.radius,
+                (f64::from(py) + 0.5 - center[1]) / shape.radius,
+            ];
+            if let Some(color) = duck.shade(camera, &parts, screen, [px, py]) {
                 pixels[py as usize * width as usize + px as usize] = color;
             }
         }
@@ -342,9 +487,12 @@ fn render_duck(
     paint_outline(pond, &mut pixels, coat.body_colors());
 
     if let Some(phase) = pose.feeding_phase {
-        let bill_tip = duck.bill_x() + 0.21;
-        let mouth = [0, 1].map(|i| center[i] + heading[i] * shape.radius * bill_tip);
-        paint_peas_and_ripples(pond, &mut pixels, mouth, heading, phase, shape.radius);
+        let projected = camera.project(duck.bill_tip());
+        let mouth = [0, 1].map(|i| center[i] + shape.radius * projected[i]);
+        let forward = camera.project([1.0, 0.0, 0.0]);
+        let length = forward[0].hypot(forward[1]);
+        let feeding_heading = forward.map(|component| component / length);
+        paint_peas_and_ripples(pond, &mut pixels, mouth, feeding_heading, phase, shape.radius);
     }
 
     KoiFrame {
@@ -437,6 +585,21 @@ mod tests {
             serde_json::from_str(include_str!("../../tests/fixtures/account-with-history.json"))
                 .expect("valid fixture");
         derive_koi_development(&snapshot).expect("valid development")
+    }
+
+    #[test]
+    fn side_camera_keeps_height_and_turns_the_bill_continuously() {
+        let bill = [1.0, 0.0, 0.5];
+        let right = Camera::new([1.0, 0.0]).project(bill);
+        let left = Camera::new([-1.0, 0.0]).project(bill);
+        let front = Camera::new([0.0, 1.0]).project(bill);
+        let back = Camera::new([0.0, -1.0]).project(bill);
+        assert_eq!(right[0], -left[0]);
+        assert_eq!(right[1], left[1]);
+        assert_eq!(front[0], 0.0);
+        assert_eq!(back[0], 0.0);
+        assert!(front[1] > back[1]);
+        assert!(right[1] < 0.0);
     }
 
     #[test]
