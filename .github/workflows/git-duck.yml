@@ -28,7 +28,7 @@ jobs:
       
             - name: Verify pinned commit
               run: |
-                EXPECTED="5cdba9b67a5d57ddee8cb1c6f4bc91936e6f61e2"
+                EXPECTED="cb4b3e05cca5126923ee2b420408e12c4962e609"
                 ACTUAL=$(git rev-parse HEAD)
       
                 if [ "$ACTUAL" != "$EXPECTED" ]; then
@@ -54,7 +54,9 @@ jobs:
       
                 ./target/release/git-koi render \
                   "$RUNNER_TEMP/snapshot.json" \
-                  --output-dir "$RUNNER_TEMP/duck"
+                  --output-dir "$RUNNER_TEMP/duck" \
+                  --size 640x256 \
+                  --scale 1
       
             - name: Upload GIF only
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
