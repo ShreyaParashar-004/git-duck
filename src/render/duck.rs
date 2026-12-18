@@ -3,18 +3,24 @@
 use std::f64::consts::TAU;
 
 use crate::behavior::Behavior;
-use crate::coat::{KoiBody, KoiCoat, Print, SurfacePoint};
+use crate::coat::KoiBody;
 use crate::koi::{KoiDevelopment, YOUNG_SHAPE_CONTRIBUTIONS, calculate_growth_fraction};
-use crate::motion::{
-    Course, STILL_POSE, SwimPose, calculate_stretched_swim_pose, stretched_frame_count,
-};
-use crate::pond::{Lap, PondSize};
+use crate::motion::{STILL_POSE, SwimPose};
+use crate::pond::PondSize;
 
 use super::KoiFrame;
-use super::passes::paint_outline;
-use super::shading::{adjust_saturation, calculate_dither_threshold, choose_shade};
+use super::shading::choose_shade;
 
-const CLEARANCE: f64 = 1.25;
+const CLEARANCE: f64 = 1.35;
+const PLUMAGE: [[u8; 4]; 4] = [
+    [139, 137, 134, 255],
+    [185, 183, 180, 255],
+    [228, 227, 223, 255],
+    [255, 254, 250, 255],
+];
+const OUTLINE: [u8; 4] = [55, 52, 48, 255];
+const WATER: [u8; 4] = [112, 178, 192, 255];
+const WATER_LIGHT: [u8; 4] = [172, 219, 224, 255];
 const BILL: [[u8; 4]; 3] = [
     [166, 78, 34, 255],
     [238, 141, 45, 255],
@@ -43,117 +49,152 @@ impl DuckShape {
             young: 1.0 - (growth / adult).min(1.0),
         }
     }
-
-    fn coat(self, development: &KoiDevelopment, body: KoiBody) -> KoiCoat {
-        KoiCoat::new(development, body, |along| {
-            self.half_width(1.1 - 2.16 * along) * self.radius
-        })
-    }
-
-    fn half_width(self, x: f64) -> f64 {
-        let ellipse_width = |cx: f64, rx: f64, ry: f64| {
-            ry * (1.0 - ((x - cx) / rx).powi(2)).max(0.0).sqrt()
-        };
-        ellipse_width(-0.18, 0.70, 0.40)
-            .max(ellipse_width(0.21, 0.27, 0.225))
-            .max(ellipse_width(0.40, 0.32 + 0.035 * self.young, 0.29 + 0.035 * self.young))
-            .max(ellipse_width(-0.78, 0.27, 0.24))
-            .max(0.035)
-    }
 }
 
-/// Render the duck in a centered, still pose using the existing palette and growth data.
+/// Render the duck in a centered, still pose. The palette is always duck white,
+/// regardless of the historical koi body argument.
 pub fn render_duck_in(
     development: &KoiDevelopment,
-    body: KoiBody,
+    _body: KoiBody,
     pond: PondSize,
 ) -> KoiFrame {
     let shape = DuckShape::new(development);
-    let coat = shape.coat(development, body);
-    render_duck(pond, shape, &coat, &STILL_POSE, None)
+    render_duck(pond, shape, &STILL_POSE, [0.0, 0.0], [1.0, 0.0], 0.0)
 }
 
-/// A duck animation using the original behavior, pose timing, and date-seeded tracks.
+/// A lively duck routine. Contribution activity governs the pace and feeding,
+/// rather than selecting just one motion for the entire day.
 pub struct DuckSwimLoop {
     shape: DuckShape,
-    coat: KoiCoat,
     pond: PondSize,
     behavior: Behavior,
-    lap: Lap,
 }
 
 impl DuckSwimLoop {
     /// Prepare the account's daily animation.
     pub fn new(
         development: &KoiDevelopment,
-        body: KoiBody,
+        _body: KoiBody,
         behavior: Behavior,
         pond: PondSize,
     ) -> Self {
-        let shape = DuckShape::new(development);
-        let coat = shape.coat(development, body);
-        // The original lap constructor reserves about one third of its length
-        // argument on either side. Reserve space for the duck's whole silhouette.
-        let clearance_length = shape.radius * 3.45;
-        let lap = if matches!(calculate_stretched_swim_pose(behavior, 0, 1).course, Course::Lap { .. }) {
-            Lap::draw_day_tracks(development, pond, clearance_length)
-                .find(|track| {
-                    (0..stretched_frame_count(behavior, track.stretch())).all(|index| {
-                        let pose = calculate_stretched_swim_pose(behavior, index, track.stretch());
-                        let (center, _) = position_and_heading(&pose, Some(track));
-                        let room = [
-                            f64::from(pond.width_pixels()) / 2.0,
-                            f64::from(pond.height_pixels()) / 2.0,
-                        ];
-                        (0..2).all(|axis| center[axis].abs() + shape.radius * CLEARANCE + 2.0 <= room[axis])
-                    })
-                })
-                .unwrap_or_else(|| Lap::draw_circle(pond, clearance_length))
-        } else {
-            Lap::draw_circle(pond, clearance_length)
-        };
         Self {
-            shape,
-            coat,
+            shape: DuckShape::new(development),
             pond,
             behavior,
-            lap,
         }
     }
 
-    /// Number of frames in the seamless loop.
+    /// The loop lasts 12–18 seconds, according to recent contribution activity.
     pub fn frame_count(&self) -> u32 {
-        stretched_frame_count(self.behavior, self.lap.stretch())
+        match self.behavior {
+            Behavior::DeepRest => 270,
+            Behavior::Rest | Behavior::SurfaceFeeding => 240,
+            Behavior::Cruise => 210,
+            Behavior::Dart => 180,
+        }
     }
 
-    /// Render a frame; indices wrap at the original animation's loop length.
+    /// Render one frame, including swimming, a 360-degree spin, and head-first
+    /// dunking in every behavior. Wrap seamlessly at the loop length.
     pub fn render_frame(&self, index: u32) -> KoiFrame {
-        let pose = calculate_stretched_swim_pose(self.behavior, index, self.lap.stretch());
-        render_duck(self.pond, self.shape, &self.coat, &pose, Some(&self.lap))
+        let phase = f64::from(index % self.frame_count()) / f64::from(self.frame_count());
+        let routine = routine_at(phase, self.pond, self.shape, self.behavior);
+        render_duck(
+            self.pond,
+            self.shape,
+            &routine.pose,
+            routine.center,
+            routine.heading,
+            routine.dunk,
+        )
     }
 }
 
-fn position_and_heading(pose: &SwimPose, lap: Option<&Lap>) -> ([f64; 2], [f64; 2]) {
-    match pose.course {
-        Course::Hover {
-            heading_offset_radians,
-            drift_pixels,
-        } => {
-            let angle = heading_offset_radians - 0.12;
-            (drift_pixels, [angle.cos(), angle.sin()])
+struct Routine {
+    pose: SwimPose,
+    center: [f64; 2],
+    heading: [f64; 2],
+    dunk: f64,
+}
+
+fn ease(x: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+fn routine_at(phase: f64, pond: PondSize, shape: DuckShape, behavior: Behavior) -> Routine {
+    let phase = phase.rem_euclid(1.0);
+    let half = [
+        f64::from(pond.width_pixels()) / 2.0,
+        f64::from(pond.height_pixels()) / 2.0,
+    ];
+    let room = half.map(|side| (side - shape.radius * CLEARANCE - 8.0).max(0.0));
+    let rx = room[0] * 0.88;
+    let ry = room[1] * 0.58;
+    let point = |angle: f64| [rx * angle.cos(), ry * angle.sin()];
+    let tangent = |angle: f64| {
+        let direct = [-rx * angle.sin(), ry * angle.cos()];
+        let length = direct[0].hypot(direct[1]);
+        if length > 1e-9 {
+            direct.map(|component| component / length)
+        } else {
+            [1.0, 0.0]
         }
-        Course::Lap { angle_radians } => {
-            let track = lap.expect("a lap pose has a track");
-            let center = track.position_behind(angle_radians, 0.0);
-            let behind = track.position_behind(angle_radians, 1.0);
-            let delta = [center[0] - behind[0], center[1] - behind[1]];
-            let length = delta[0].hypot(delta[1]);
-            (center, if length > 1e-9 {
-                [delta[0] / length, delta[1] / length]
-            } else {
-                [1.0, 0.0]
-            })
+    };
+
+    let mut pose = STILL_POSE;
+    pose.wave_phase_radians = phase * TAU * 20.0;
+    pose.wave_strength = match behavior {
+        Behavior::DeepRest => 0.40,
+        Behavior::Rest => 0.55,
+        Behavior::SurfaceFeeding => 0.70,
+        Behavior::Cruise => 0.85,
+        Behavior::Dart => 1.0,
+    };
+    pose.depth = 0.0;
+    pose.feeding_phase = None;
+    pose.mouth_opening = 0.0;
+
+    // Swim along half an oval, pause and spin, then swim the other half.
+    let pi = std::f64::consts::PI;
+    let (center, heading, dunk) = if phase < 0.30 {
+        let angle = -pi / 2.0 + pi * ease(phase / 0.30);
+        (point(angle), tangent(angle), 0.0)
+    } else if phase < 0.48 {
+        let progress = (phase - 0.30) / 0.18;
+        let turn = TAU * ease(progress);
+        let yaw = pi + turn;
+        let base = point(pi / 2.0);
+        let wobble = shape.radius * 0.11;
+        (
+            [
+                base[0] + wobble * turn.sin(),
+                base[1] - wobble * 0.45 * (1.0 - turn.cos()),
+            ],
+            [yaw.cos(), yaw.sin()],
+            0.0,
+        )
+    } else if phase < 0.78 {
+        let angle = pi / 2.0 + pi * ease((phase - 0.48) / 0.30);
+        (point(angle), tangent(angle), 0.0)
+    } else {
+        // Two gentle head-first dives, leaving the tail and orange feet above
+        // the water for a moment, then return to the starting swim pose.
+        let progress = (phase - 0.78) / 0.22;
+        let dunk = (TAU * progress).sin().powi(2);
+        if behavior == Behavior::SurfaceFeeding {
+            pose.feeding_phase = Some((progress * 2.0).fract());
+            pose.mouth_opening = dunk;
         }
+        (point(-pi / 2.0), [1.0, 0.0], dunk)
+    };
+
+    Routine {
+        pose,
+        center,
+        heading,
+        dunk,
     }
 }
 
@@ -184,6 +225,18 @@ impl Camera {
         }
     }
 
+    fn pitched(self, pitch: f64) -> Self {
+        let (sin, cos) = pitch.sin_cos();
+        let rotate = |axis: [f64; 3]| {
+            [cos * axis[0] - sin * axis[2], axis[1], sin * axis[0] + cos * axis[2]]
+        };
+        Self {
+            right: rotate(self.right),
+            down: rotate(self.down),
+            near: rotate(self.near),
+        }
+    }
+
     fn project(self, point: [f64; 3]) -> [f64; 2] {
         [dot(self.right, point), dot(self.down, point)]
     }
@@ -205,6 +258,7 @@ enum PartKind {
     Wing,
     UpperBill,
     LowerBill,
+    Foot,
     Eye,
     Nostril,
 }
@@ -274,17 +328,18 @@ impl Part {
 
 struct DuckPose<'a> {
     shape: DuckShape,
-    coat: &'a KoiCoat,
     pose: &'a SwimPose,
+    dunk: f64,
+    pitch: f64,
 }
 
 impl DuckPose<'_> {
     fn head_x(&self) -> f64 {
-        0.40 - 0.20 * self.pose.depth + 0.12 * self.dip()
+        0.40 + 0.08 * self.dip()
     }
 
     fn head_z(&self) -> f64 {
-        0.52 - 0.26 * self.pose.depth - 0.32 * self.dip()
+        0.52 - 0.18 * self.dip()
     }
 
     fn dip(&self) -> f64 {
@@ -300,7 +355,7 @@ impl DuckPose<'_> {
     }
 
     fn parts(&self, camera: Camera) -> Vec<Part> {
-        let mut parts = Vec::with_capacity(13);
+        let mut parts = Vec::with_capacity(17);
         let mut add = |kind, center, radii| {
             parts.push(Part::new(camera, kind, center, radii));
         };
@@ -308,6 +363,22 @@ impl DuckPose<'_> {
         let hz = self.head_z();
         let young = self.shape.young;
         let wave = self.pose.wave_phase_radians.sin() * self.pose.wave_strength.min(1.0);
+
+        // Amber webbed paddles, tucked under the body while swimming.
+        // The feet become gently visible as the tail lifts during a dunk.
+        for side in [-1.0, 1.0] {
+            let kick = wave * side * 0.07;
+            add(
+                PartKind::Foot,
+                [-0.53 + kick, side * 0.24, -0.28 + 0.07 * self.dunk],
+                [0.18, 0.095, 0.070],
+            );
+            add(
+                PartKind::Foot,
+                [-0.64 + kick, side * 0.27, -0.28 + 0.07 * self.dunk],
+                [0.12, 0.12, 0.065],
+            );
+        }
 
         // Layered tail feathers, rounded floating body, and a short upright neck.
         add(PartKind::Plumage, [-0.80, 0.0, 0.09], [0.26, 0.25, 0.135]);
@@ -339,11 +410,7 @@ impl DuckPose<'_> {
         add(PartKind::UpperBill, [bx, 0.0, bz + 0.025], [0.26, 0.19, 0.076]);
 
         let eye_radius = (0.061 + 0.015 * young).max(1.15 / self.shape.radius);
-        let eye_height = if self.pose.depth > 0.3 {
-            (eye_radius * 0.27).max(0.5 / self.shape.radius)
-        } else {
-            eye_radius
-        };
+        let eye_height = eye_radius;
         for side in [-1.0, 1.0] {
             add(
                 PartKind::Eye,
@@ -360,48 +427,6 @@ impl DuckPose<'_> {
         parts
     }
 
-    fn surface(&self, point: [f64; 3], pixel: [u32; 2]) -> SurfacePoint {
-        let [x, y, z] = point;
-        let width = self.shape.half_width(x);
-        // Wrap language markings around the upright body so they turn with it.
-        let lateral = y.atan2(z + 0.08) / std::f64::consts::PI;
-        SurfacePoint {
-            along_fraction: ((1.1 - x) / 2.16).clamp(0.0, 1.0),
-            lateral_fraction: lateral.clamp(-1.0, 1.0),
-            length_pixels: 2.16 * self.shape.radius,
-            half_width_pixels: (width * self.shape.radius).max(1.0),
-            dither_threshold: calculate_dither_threshold(pixel),
-        }
-    }
-
-    fn plumage(
-        &self,
-        surface: &SurfacePoint,
-        pixel: [u32; 2],
-        brightness: f64,
-        wing: Option<f64>,
-    ) -> [u8; 4] {
-        let patch = self.coat.paint(Print::Patches, surface);
-        if patch.is_some()
-            && wing.is_none()
-            && let Some(glint) = self.coat.paint(Print::Glints, surface)
-        {
-            return glint.shade_ramp[0];
-        }
-        let paint = wing
-            .filter(|detail| *detail > 0.72)
-            .and_then(|_| self.coat.paint(Print::Streak, surface))
-            .or_else(|| {
-                wing.filter(|detail| *detail < 0.30)
-                    .and_then(|_| self.coat.paint(Print::Accent, surface))
-            })
-            .or(patch)
-            .or_else(|| self.coat.paint(Print::Ground, surface))
-            .expect("the ground covers each feather");
-        let light = brightness + paint.brightness_shift + 0.12 * paint.sheen;
-        adjust_saturation(choose_shade(paint.shade_ramp, light, pixel), paint.saturation)
-    }
-
     fn shade(
         &self,
         camera: Camera,
@@ -415,10 +440,15 @@ impl DuckPose<'_> {
             .filter_map(|part| part.hit(camera, screen, origin).map(|hit| (part, hit)))
             .max_by(|a, b| a.1.depth.total_cmp(&b.1.depth))?;
         let light = camera.lighting(hit.normal);
-        let brightness = 0.41 + 0.57 * light;
+        let brightness = 0.48 + 0.51 * light;
+        // The submerged bill/head/body fade from view as the duck tips forward.
+        let world_z = self.pitch.cos() * hit.point[2] - self.pitch.sin() * hit.point[0];
+        if world_z < -1.5 + 1.4 * self.dunk {
+            return None;
+        }
         match part.kind {
             PartKind::Eye => {
-                if self.pose.depth <= 0.3 && light > 0.91 {
+                if light > 0.91 {
                     Some(EYE_LIGHT)
                 } else {
                     Some(EYE)
@@ -427,20 +457,15 @@ impl DuckPose<'_> {
             PartKind::Nostril => Some(BILL[0]),
             PartKind::UpperBill => Some(choose_shade(&BILL, brightness, pixel)),
             PartKind::LowerBill => Some(choose_shade(&BILL, brightness - 0.20, pixel)),
-            PartKind::Plumage => {
-                let surface = self.surface(hit.point, pixel);
-                Some(self.plumage(&surface, pixel, brightness, None))
-            }
+            PartKind::Foot => Some(choose_shade(&BILL, brightness - 0.12, pixel)),
+            PartKind::Plumage => Some(choose_shade(&PLUMAGE, brightness, pixel)),
             PartKind::Wing => {
                 let x = (hit.point[0] - part.center[0]) / part.radii[0];
                 let z = (hit.point[2] - part.center[2]) / part.radii[2];
                 let feather = (z + 0.3 * x).abs();
                 let seam = x < -0.06 && (feather - 0.44).abs() < 0.09;
-                let tip = ((1.0 - x) / 2.0).clamp(0.0, 1.0);
-                let rim = (x * x + z * z).sqrt() * 0.8;
-                let surface = self.surface(hit.point, pixel);
                 let shade = brightness - 0.12 - if seam { 0.15 } else { 0.0 };
-                Some(self.plumage(&surface, pixel, shade, Some(tip.max(rim))))
+                Some(choose_shade(&PLUMAGE, shade, pixel))
             }
         }
     }
@@ -449,23 +474,29 @@ impl DuckPose<'_> {
 fn render_duck(
     pond: PondSize,
     shape: DuckShape,
-    coat: &KoiCoat,
     pose: &SwimPose,
-    lap: Option<&Lap>,
+    mut center: [f64; 2],
+    heading: [f64; 2],
+    dunk: f64,
 ) -> KoiFrame {
-    let (mut center, heading) = position_and_heading(pose, lap);
     let width = pond.width_pixels();
     let height = pond.height_pixels();
     let half = [f64::from(width) / 2.0, f64::from(height) / 2.0];
 
     // A little vertical bob; the camera keeps the duck upright while it yaws.
-    center[1] += shape.radius * 0.025 * pose.wave_phase_radians.sin();
+    center[1] += shape.radius * (0.025 * pose.wave_phase_radians.sin() + 0.08 * dunk);
     for axis in 0..2 {
         let limit = (half[axis] - shape.radius * CLEARANCE - 2.0).max(0.0);
         center[axis] = center[axis].clamp(-limit, limit) + half[axis];
     }
-    let camera = Camera::new(heading);
-    let duck = DuckPose { shape, coat, pose };
+    let pitch = 1.08 * dunk;
+    let camera = Camera::new(heading).pitched(pitch);
+    let duck = DuckPose {
+        shape,
+        pose,
+        dunk,
+        pitch,
+    };
     let parts = duck.parts(camera);
     let mut pixels = vec![[0; 4]; pond.pixel_count()];
     let reach = shape.radius * CLEARANCE;
@@ -484,12 +515,16 @@ fn render_duck(
             }
         }
     }
-    paint_outline(pond, &mut pixels, coat.body_colors());
+    outline_duck(pond, &mut pixels);
+    paint_motion_water(pond, &mut pixels, center, heading, shape.radius, pose.wave_phase_radians, dunk);
 
     if let Some(phase) = pose.feeding_phase {
         let projected = camera.project(duck.bill_tip());
-        let mouth = [0, 1].map(|i| center[i] + shape.radius * projected[i]);
-        let forward = camera.project([1.0, 0.0, 0.0]);
+        let mouth = [
+            center[0] + shape.radius * projected[0],
+            center[1] + shape.radius * 0.25,
+        ];
+        let forward = Camera::new(heading).project([1.0, 0.0, 0.0]);
         let length = forward[0].hypot(forward[1]);
         let feeding_heading = forward.map(|component| component / length);
         paint_peas_and_ripples(pond, &mut pixels, mouth, feeding_heading, phase, shape.radius);
@@ -498,6 +533,77 @@ fn render_duck(
     KoiFrame {
         pond_size: pond,
         rgba_pixels: pixels,
+    }
+}
+
+fn outline_duck(pond: PondSize, pixels: &mut [[u8; 4]]) {
+    let original = pixels.to_vec();
+    let w = pond.width_pixels() as usize;
+    let h = pond.height_pixels() as usize;
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let i = y * w + x;
+            if original[i][3] == 0
+                && [i - 1, i + 1, i - w, i + w]
+                    .iter()
+                    .any(|&neighbour| original[neighbour][3] != 0)
+            {
+                pixels[i] = OUTLINE;
+            }
+        }
+    }
+}
+
+fn water_pixel(pond: PondSize, pixels: &mut [[u8; 4]], x: f64, y: f64, color: [u8; 4]) {
+    let x = x.floor() as i64;
+    let y = y.floor() as i64;
+    let width = i64::from(pond.width_pixels());
+    let height = i64::from(pond.height_pixels());
+    if x > 0 && y > 0 && x < width - 1 && y < height - 1 {
+        let i = (y * width + x) as usize;
+        if pixels[i][3] == 0 {
+            pixels[i] = color;
+        }
+    }
+}
+
+fn paint_motion_water(
+    pond: PondSize,
+    pixels: &mut [[u8; 4]],
+    center: [f64; 2],
+    heading: [f64; 2],
+    radius: f64,
+    wave: f64,
+    dunk: f64,
+) {
+    let water_y = center[1] + radius * 0.24;
+    let phase = (wave / TAU).rem_euclid(1.0);
+
+    // Small, trailing ripple arcs make motion visible even on a transparent pond.
+    for ring in 0..2 {
+        let life = (phase + f64::from(ring) * 0.5).fract();
+        let reach = radius * (0.64 + life * 0.29);
+        for step in 0..90 {
+            let angle = f64::from(step) * TAU / 90.0;
+            let point = [angle.cos() * reach, angle.sin() * reach * 0.34];
+            let behind = heading[0] * point[0] + heading[1] * point[1] < -radius * 0.12;
+            if (behind || dunk > 0.12) && (life < 0.55 || step % 3 != 0) {
+                water_pixel(pond, pixels, center[0] + point[0], water_y + point[1], WATER);
+            }
+        }
+    }
+
+    // Short droplets beside the point where the beak enters the water.
+    if dunk > 0.18 {
+        let splash = (dunk * std::f64::consts::PI).sin().max(0.0);
+        let mouth_x = center[0] + heading[0] * radius * 0.60;
+        for drop in 0..7 {
+            let spread = f64::from(drop) - 3.0;
+            let x = mouth_x + spread * radius * (0.07 + 0.12 * splash);
+            let y = water_y - radius * splash * (0.14 + 0.24 * (1.0 - spread.abs() / 4.0));
+            water_pixel(pond, pixels, x, y, WATER_LIGHT);
+            water_pixel(pond, pixels, x, y + 1.0, WATER);
+        }
     }
 }
 
@@ -537,7 +643,7 @@ fn paint_peas_and_ripples(
             paint_water(
                 mouth[0] + heading[0] * forward + side[0] * lateral,
                 mouth[1] + heading[1] * forward + side[1] * lateral,
-                [120, 178, 195, 255],
+                WATER,
             );
         }
     }
@@ -600,6 +706,32 @@ mod tests {
         assert_eq!(back[0], 0.0);
         assert!(front[1] > back[1]);
         assert!(right[1] < 0.0);
+    }
+
+    #[test]
+    fn even_a_resting_duck_swims_turns_and_dunks() {
+        let pond = PondSize::default();
+        let shape = DuckShape::new(&fixture());
+        for behavior in Behavior::ALL {
+            let start = routine_at(0.0, pond, shape, behavior);
+            let swim = routine_at(0.15, pond, shape, behavior);
+            let spin = routine_at(0.39, pond, shape, behavior);
+            let dunk = routine_at(0.835, pond, shape, behavior);
+            assert!(swim.center[0] > start.center[0] + 10.0);
+            assert!(spin.heading[0] > 0.9);
+            assert!(dunk.dunk > 0.95);
+            assert_eq!(dunk.pose.feeding_phase.is_some(), behavior == Behavior::SurfaceFeeding);
+        }
+    }
+
+    #[test]
+    fn duck_plumage_does_not_use_language_pigments() {
+        let development = fixture();
+        let frame = render_duck_in(&development, KoiBody::Gold, PondSize::default());
+        for color in frame.rgba_pixels {
+            assert!(color[3] == 0 || PLUMAGE.contains(&color) || BILL.contains(&color)
+                || [OUTLINE, EYE, EYE_LIGHT, WATER, WATER_LIGHT].contains(&color));
+        }
     }
 
     #[test]
